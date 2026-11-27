@@ -60,8 +60,8 @@
 
 <script>
 // HM-10 style BLE serial module: service FFE0, characteristic FFE1
-const SERVICE = 0xffe0;
-const CHARACTERISTIC = 0xffe1;
+const SERVICE = '0000ffe0-0000-1000-8000-00805f9b34fb';
+const CHARACTERISTIC = '0000ffe1-0000-1000-8000-00805f9b34fb';
 const CHUNK_SIZE = 20; // max bytes per BLE write
 
 const log = document.getElementById('log');
@@ -113,6 +113,7 @@ async function connect() {
     addMessage('Web Bluetooth is not supported in this browser. On iPhone use Bluefy.', 'info');
     return;
   }
+  let step = 'choosing device';
   try {
     device = await navigator.bluetooth.requestDevice({
       acceptAllDevices: true,
@@ -120,10 +121,14 @@ async function connect() {
     });
     device.addEventListener('gattserverdisconnected', onDisconnected);
 
+    step = 'connecting';
     const server = await device.gatt.connect();
+    step = 'finding service FFE0';
     const service = await server.getPrimaryService(SERVICE);
+    step = 'finding characteristic FFE1';
     characteristic = await service.getCharacteristic(CHARACTERISTIC);
     characteristic.addEventListener('characteristicvaluechanged', onData);
+    step = 'enabling notifications';
     await characteristic.startNotifications();
 
     decoder = new TextDecoder();
@@ -131,7 +136,10 @@ async function connect() {
     setConnected(true);
     addMessage('Connected to ' + (device.name || 'device'), 'info');
   } catch (error) {
-    addMessage('Error: ' + error.message, 'info');
+    // Some browsers throw errors without a message, so show everything we have
+    const details = (error && (error.message || error.name)) || String(error);
+    addMessage('Error while ' + step + ': ' + details, 'info');
+    if (device && device.gatt.connected) device.gatt.disconnect();
   }
 }
 
