@@ -7,12 +7,11 @@
 <style>
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; }
-  body { font: 16px/1.5 system-ui, sans-serif; background: #fff; color: #111; }
+  :root { --bg: #fff; --ink: #111; --bubble: #f0f0f0; --border: #ccc; }
   @media (prefers-color-scheme: dark) {
-    body { background: #111; color: #eee; }
-    .msg { background: #222; }
-    input { background: #111; color: #eee; border-color: #333; }
+    :root { --bg: #111; --ink: #eee; --bubble: #262626; --border: #333; }
   }
+  body { font: 16px/1.5 system-ui, sans-serif; background: var(--bg); color: var(--ink); }
   .app {
     max-width: 600px; height: 100%; margin: 0 auto;
     display: flex; flex-direction: column; gap: 10px; padding: 12px;
@@ -31,7 +30,7 @@
   #log { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
   .msg {
     max-width: 85%; padding: 6px 12px; border-radius: 10px; margin-top: 6px;
-    background: #f0f0f0; white-space: pre-wrap; overflow-wrap: anywhere;
+    background: var(--bubble); color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere;
   }
   .msg.out { align-self: flex-end; background: #0a5cff; color: #fff; }
   .msg.info { background: none; color: #888; font-size: 14px; padding: 0; }
@@ -44,7 +43,8 @@
   form { display: flex; gap: 8px; }
   input {
     flex: 1; font: inherit; padding: 10px 12px;
-    border: 1px solid #ccc; border-radius: 10px;
+    border: 1px solid var(--border); border-radius: 10px;
+    background: var(--bg); color: var(--ink);
   }
 </style>
 </head>
