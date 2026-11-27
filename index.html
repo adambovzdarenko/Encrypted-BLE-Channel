@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BLE Chat</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font: 16px/1.5 system-ui, sans-serif;
+    background: #fff; color: #111;
+  }
+  @media (prefers-color-scheme: dark) {
+    body { background: #111; color: #eee; }
+    .msg { background: #222; }
+    input { background: #111; color: #eee; border-color: #333; }
+  }
+  .app {
+    max-width: 600px; height: 100%; margin: 0 auto;
+    display: flex; flex-direction: column; gap: 10px; padding: 12px;
+  }
+  header { display: flex; align-items: center; gap: 10px; }
+  h1 { flex: 1; margin: 0; font-size: 20px; }
+  #status { font-size: 14px; color: #888; }
+  button {
+    font: inherit; padding: 10px 16px; border: 0; border-radius: 10px;
+    background: #0a5cff; color: #fff; cursor: pointer;
+  }
+  button:disabled { opacity: 0.4; }
+  #log { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
+  .msg {
+    max-width: 85%; padding: 6px 12px; border-radius: 10px;
+    background: #f0f0f0; white-space: pre-wrap; overflow-wrap: anywhere;
+  }
+  .msg.out { align-self: flex-end; background: #0a5cff; color: #fff; }
+  .msg.info { background: none; color: #888; font-size: 14px; padding: 0; }
+  form { display: flex; gap: 8px; }
+  input {
+    flex: 1; font: inherit; padding: 10px 12px;
+    border: 1px solid #ccc; border-radius: 10px;
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <h1>BLE Chat</h1>
+    <span id="status">Disconnected</span>
+    <button id="connect">Connect</button>
+  </header>
+
+  <div id="log"></div>
+
+  <form id="form">
+    <input id="text" placeholder="Message" autocomplete="off" disabled>
+    <button id="send" disabled>Send</button>
+  </form>
+</div>
+
+<script>
+// HM-10 style BLE serial module: service FFE0, characteristic FFE1
+const SERVICE = 0xffe0;
+const CHARACTERISTIC = 0xffe1;
+const CHUNK_SIZE = 20; // max bytes per BLE write
+
+const log = document.getElementById('log');
+const statusEl = document.getElementById('status');
+const connectBtn = document.getElementById('connect');
+const textInput = document.getElementById('text');
+const sendBtn = document.getElementById('send');
+
+const encoder = new TextEncoder();
+let decoder = new TextDecoder();
+let device = null;
+let characteristic = null;
+let buffer = '';
+
+function addMessage(text, type) {
+  const div = document.createElement('div');
+  div.className = 'msg ' + type;
+  div.textContent = text;
+  log.append(div);
+  log.scrollTop = log.scrollHeight;
+}
+
+function setConnected(connected) {
+  statusEl.textContent = connected ? 'Connected' : 'Disconnected';
+  connectBtn.textContent = connected ? 'Disconnect' : 'Connect';
+  textInput.disabled = !connected;
+  sendBtn.disabled = !connected;
+}
+
+// Data arrives in small pieces, so collect it until a newline
+function onData(event) {
+  buffer += decoder.decode(event.target.value, { stream: true });
+  let index;
+  while ((index = buffer.indexOf('\n')) >= 0) {
+    const line = buffer.slice(0, index).trim();
+    buffer = buffer.slice(index + 1);
+    if (line) addMessage(line, 'in');
+  }
+}
+
+function onDisconnected() {
+  characteristic = null;
+  setConnected(false);
+  addMessage('Disconnected', 'info');
+}
+
+async function connect() {
+  if (!navigator.bluetooth) {
+    addMessage('Web Bluetooth is not supported in this browser. On iPhone use Bluefy.', 'info');
+    return;
+  }
+  try {
+    device = await navigator.bluetooth.requestDevice({
+      acceptAllDevices: true,
+      optionalServices: [SERVICE]
+    });
+    device.addEventListener('gattserverdisconnected', onDisconnected);
+
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(SERVICE);
+    characteristic = await service.getCharacteristic(CHARACTERISTIC);
+    characteristic.addEventListener('characteristicvaluechanged', onData);
+    await characteristic.startNotifications();
+
+    decoder = new TextDecoder();
+    buffer = '';
+    setConnected(true);
+    addMessage('Connected to ' + (device.name || 'device'), 'info');
+  } catch (error) {
+    addMessage('Error: ' + error.message, 'info');
+  }
+}
+
+async function send(text) {
+  const data = encoder.encode(text + '\n');
+  for (let i = 0; i < data.length; i += CHUNK_SIZE) {
+    await characteristic.writeValue(data.slice(i, i + CHUNK_SIZE));
+  }
+}
+
+connectBtn.addEventListener('click', () => {
+  if (device && device.gatt.connected) device.gatt.disconnect();
+  else connect();
+});
+
+document.getElementById('form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const text = textInput.value.trim();
+  if (!text || !characteristic) return;
+  textInput.value = '';
+  addMessage(text, 'out');
+  try {
+    await send(text);
+  } catch (error) {
+    addMessage('Send failed: ' + error.message, 'info');
+  }
+});
+</script>
+</body>
+</html>
