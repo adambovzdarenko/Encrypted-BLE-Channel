@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Encrypted BLE Chat</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  :root { --bg: #fff; --ink: #111; --bubble: #f0f0f0; --border: #ccc; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #111; --ink: #eee; --bubble: #262626; --border: #333; }
+  }
+  body { font: 16px/1.5 system-ui, sans-serif; background: var(--bg); color: var(--ink); }
+  .app {
+    max-width: 600px; height: 100%; margin: 0 auto;
+    display: flex; flex-direction: column; gap: 10px; padding: 12px;
+  }
+  header { display: flex; align-items: center; gap: 10px; }
+  h1 { flex: 1; margin: 0; font-size: 20px; }
+  #status { font-size: 14px; color: #888; }
+  button {
+    font: inherit; padding: 10px 16px; border: 0; border-radius: 10px;
+    background: #0a5cff; color: #fff; cursor: pointer;
+  }
+  button:disabled { opacity: 0.4; }
+  .key { display: flex; gap: 8px; align-items: center; font-size: 14px; }
+  .key input { font-size: 14px; }
+  #keyState { color: #888; white-space: nowrap; }
+  #log { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+  .msg {
+    max-width: 85%; padding: 6px 12px; border-radius: 10px; margin-top: 6px;
+    background: var(--bubble); color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere;
+  }
+  .msg.out { align-self: flex-end; background: #0a5cff; color: #fff; }
+  .msg.info { background: none; color: #888; font-size: 14px; padding: 0; }
+  .msg.error { background: none; color: #e6261f; font-size: 14px; padding: 0; margin-top: 0; }
+  .hex {
+    max-width: 85%; font: 12px/1.4 ui-monospace, Menlo, monospace;
+    color: #888; overflow-wrap: anywhere;
+  }
+  .hex.out { align-self: flex-end; text-align: right; }
+  form { display: flex; gap: 8px; }
+  input {
+    flex: 1; font: inherit; padding: 10px 12px;
+    border: 1px solid var(--border); border-radius: 10px;
+    background: var(--bg); color: var(--ink);
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <h1>Encrypted BLE Chat</h1>
+    <span id="status">Disconnected</span>
+    <button id="connect">Connect</button>
+  </header>
+
+  <form class="key" id="keyForm">
+    <input id="keyInput" type="password" placeholder="Key: 64 hex characters" autocomplete="off">
+    <button>Save</button>
+    <span id="keyState">No key</span>
+  </form>
+
+  <div id="log"></div>
+
+  <form id="form">
+    <input id="text" placeholder="Message" autocomplete="off" disabled>
+    <button id="send" disabled>Send</button>
+  </form>
+</div>
+
+<script type="module">
+import { chacha20poly1305 } from 'https://cdn.jsdelivr.net/npm/@noble/ciphers@2.4.0/chacha.js';
+
+// PROTOCOL START
+// Packet (sent as hex + '\n'): [session 4][counter 4][ciphertext][tag 16]
+// Nonce (12 bytes):            [direction 1][0 0 0][session 4][counter 4]
+const DIR_TO_ARDUINO = 0x01;
+const DIR_FROM_ARDUINO = 0x02;
+const HEADER_LEN = 8;
+const TAG_LEN = 16;
+const MAX_PLAINTEXT = 64;
+
+function hexToBytes(hex) {
+  if (hex.length % 2 !== 0 || /[^0-9a-fA-F]/.test(hex)) throw new Error('not a hex string');
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
+  return out;
+}
+
+function bytesToHex(bytes) {
+  return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function makeNonce(direction, session, counter) {
+  const nonce = new Uint8Array(12);
+  const view = new DataView(nonce.buffer);
+  nonce[0] = direction;
+  view.setUint32(4, session);
+  view.setUint32(8, counter);
+  return nonce;
+}
+
+class Sender {
+  constructor(key, direction) {
+    this.key = key;
+    this.direction = direction;
+    this.session = Math.floor(Date.now() / 1000) >>> 0; // grows between page loads
+    this.counter = 0;
+  }
+  pack(plaintext) {
+    if (plaintext.length > MAX_PLAINTEXT) throw new Error('message is longer than 64 bytes');
+    this.counter++;
+    const nonce = makeNonce(this.direction, this.session, this.counter);
+    const ciphertext = chacha20poly1305(this.key, nonce).encrypt(plaintext); // tag at the end
+    const packet = new Uint8Array(HEADER_LEN + ciphertext.length);
+    const view = new DataView(packet.buffer);
+    view.setUint32(0, this.session);
+    view.setUint32(4, this.counter);
+    packet.set(ciphertext, HEADER_LEN);
+    return bytesToHex(packet);
+  }
+}
+
+class Receiver {
+  constructor(key, direction) {
+    this.key = key;
+    this.direction = direction;
+    this.lastSession = null;
+    this.lastCounter = 0;
+  }
+  unpack(hex) {
+    const raw = hexToBytes(hex);
+    if (raw.length < HEADER_LEN + TAG_LEN || raw.length > HEADER_LEN + MAX_PLAINTEXT + TAG_LEN) {
+      throw new Error('wrong packet length');
+    }
+    const view = new DataView(raw.buffer);
+    const session = view.getUint32(0);
+    const counter = view.getUint32(4);
+
+    // Replay protection: (session, counter) must only grow
+    if (this.lastSession !== null &&
+        (session < this.lastSession || (session === this.lastSession && counter <= this.lastCounter))) {
+      throw new Error('replayed or old packet');
+    }
+
+    const nonce = makeNonce(this.direction, session, counter);
+    let plaintext;
+    try {
+      plaintext = chacha20poly1305(this.key, nonce).decrypt(raw.subarray(HEADER_LEN));
+    } catch {
+      throw new Error('bad tag: wrong key or modified packet');
+    }
+    // Update state only after the tag is verified
+    this.lastSession = session;
+    this.lastCounter = counter;
+    return plaintext;
+  }
+}
+// PROTOCOL END
+
+// ---------------- BLE and UI ----------------
+const SERVICE = '0000ffe0-0000-1000-8000-00805f9b34fb';
+const CHARACTERISTIC = '0000ffe1-0000-1000-8000-00805f9b34fb';
+const CHUNK_SIZE = 20; // max bytes per BLE write
+
+const log = document.getElementById('log');
+const statusEl = document.getElementById('status');
+const connectBtn = document.getElementById('connect');
+const textInput = document.getElementById('text');
+const sendBtn = document.getElementById('send');
+const keyInput = document.getElementById('keyInput');
+const keyState = document.getElementById('keyState');
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+let device = null;
+let characteristic = null;
+let buffer = '';
+let sender = null;
+let receiver = null;
+
+function add(className, text) {
+  const div = document.createElement('div');
+  div.className = className;
+  div.textContent = text;
+  log.append(div);
+  log.scrollTop = log.scrollHeight;
+}
+
+function setKey(hex) {
+  hex = hex.trim();
+  if (!/^[0-9a-fA-F]{64}$/.test(hex)) {
+    keyState.textContent = 'Need 64 hex characters';
+    return false;
+  }
+  const key = hexToBytes(hex);
+  sender = new Sender(key, DIR_TO_ARDUINO);
+  receiver = new Receiver(key, DIR_FROM_ARDUINO);
+  keyState.textContent = 'Key set';
+  try { localStorage.setItem('bleKey', hex); } catch {}
+  return true;
+}
+
+function setConnected(connected) {
+  statusEl.textContent = connected ? 'Connected' : 'Disconnected';
+  connectBtn.textContent = connected ? 'Disconnect' : 'Connect';
+  textInput.disabled = !connected;
+  sendBtn.disabled = !connected;
+}
+
+function handleLine(line) {
+  // Not a hex packet: show as plain text (e.g. a non-encrypted sketch)
+  if (!/^[0-9a-fA-F]+$/.test(line)) {
+    add('msg in', line);
+    return;
+  }
+  add('hex', line);
+  if (!receiver) {
+    add('msg error', 'Set the key to decrypt');
+    return;
+  }
+  try {
+    add('msg in', decoder.decode(receiver.unpack(line)));
+  } catch (error) {
+    add('msg error', 'Rejected: ' + error.message);
+  }
+}
+
+// Data arrives in small pieces, so collect it until a newline
+function onData(event) {
+  const value = event.target.value;
+  buffer += String.fromCharCode(...new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+  let index;
+  while ((index = buffer.indexOf('\n')) >= 0) {
+    const line = buffer.slice(0, index).trim();
+    buffer = buffer.slice(index + 1);
+    if (line) handleLine(line);
+  }
+  if (buffer.length > 1024) buffer = '';
+}
+
+function onDisconnected() {
+  characteristic = null;
+  setConnected(false);
+  add('msg info', 'Disconnected');
+}
+
+async function connect() {
+  if (!navigator.bluetooth) {
+    add('msg info', 'Web Bluetooth is not supported in this browser. On iPhone use Bluefy.');
+    return;
+  }
+  let step = 'choosing device';
+  try {
+    device = await navigator.bluetooth.requestDevice({
+      acceptAllDevices: true,
+      optionalServices: [SERVICE]
+    });
+    device.addEventListener('gattserverdisconnected', onDisconnected);
+
+    step = 'connecting';
+    const server = await device.gatt.connect();
+    step = 'finding service FFE0';
+    const service = await server.getPrimaryService(SERVICE);
+    step = 'finding characteristic FFE1';
+    characteristic = await service.getCharacteristic(CHARACTERISTIC);
+    characteristic.addEventListener('characteristicvaluechanged', onData);
+    step = 'enabling notifications';
+    await characteristic.startNotifications();
+
+    buffer = '';
+    setConnected(true);
+    add('msg info', 'Connected to ' + (device.name || 'device'));
+  } catch (error) {
+    const details = (error && (error.message || error.name)) || String(error);
+    add('msg info', 'Error while ' + step + ': ' + details);
+    if (device && device.gatt.connected) device.gatt.disconnect();
+  }
+}
+
+async function sendLine(line) {
+  const data = encoder.encode(line + '\n');
+  for (let i = 0; i < data.length; i += CHUNK_SIZE) {
+    await characteristic.writeValue(data.slice(i, i + CHUNK_SIZE));
+  }
+}
+
+connectBtn.addEventListener('click', () => {
+  if (device && device.gatt.connected) device.gatt.disconnect();
+  else connect();
+});
+
+document.getElementById('keyForm').addEventListener('submit', (event) => {
+  event.preventDefault();
+  if (setKey(keyInput.value)) keyInput.value = '';
+});
+
+document.getElementById('form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const text = textInput.value.trim();
+  if (!text || !characteristic) return;
+  if (!sender) {
+    add('msg error', 'Set the key first');
+    return;
+  }
+  let packet;
+  try {
+    packet = sender.pack(encoder.encode(text));
+  } catch (error) {
+    add('msg error', error.message);
+    return;
+  }
+  textInput.value = '';
+  add('msg out', text);
+  add('hex out', packet);
+  try {
+    await sendLine(packet);
+  } catch (error) {
+    add('msg error', 'Send failed: ' + error.message);
+  }
+});
+
+// Restore the saved key
+try {
+  const saved = localStorage.getItem('bleKey');
+  if (saved) setKey(saved);
+} catch {}
+</script>
+</body>
+</html>

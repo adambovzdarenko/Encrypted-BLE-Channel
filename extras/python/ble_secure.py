@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""
+Encrypted BLE Serial - PC side.
+
+Talks to a device running the EncryptedBleSerial protocol through a BLE
+serial module (service FFE0, characteristic FFE1).
+
+Packet (hex text, ends with '\\n'):  [session 4][counter 4][ciphertext N][tag 16]
+Nonce (rebuilt, never sent):        [direction 1][0 0 0][session 4][counter 4]
+
+The key is read from (first match wins):
+    --key-file PATH
+    environment variable EBS_KEY (64 hex characters)
+    key.txt in the current folder or next to this script
+
+Usage:
+    python3 ble_secure.py --genkey                 create key.txt and key.h
+    python3 ble_secure.py --addr AA:BB:CC:DD:EE:FF chat over BLE
+    python3 ble_secure.py --encrypt "text"         make a packet (testing)
+    python3 ble_secure.py --decrypt HEX            open a device packet (testing)
+"""
+import argparse
+import asyncio
+import os
+import struct
+import sys
+import time
+from pathlib import Path
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+
+# ============================ Configuration ============================
+DIR_TO_DEVICE = 0x01     # PC -> device
+DIR_FROM_DEVICE = 0x02   # device -> PC
+MAX_PLAINTEXT = 64       # must match EBS_MAX_PLAINTEXT on the device
+BLE_CHUNK = 20           # bytes per BLE write
+CHAR_UUID = "0000ffe1-0000-1000-8000-00805f9b34fb"
+KEY_FILE_NAME = "key.txt"   # looked up in the current folder, then next to this script
+# =======================================================================
+
+HEADER_LEN = 8
+TAG_LEN = 16
+
+
+def make_nonce(direction: int, session: int, counter: int) -> bytes:
+    return bytes([direction, 0, 0, 0]) + struct.pack(">II", session, counter)
+
+
+class Sender:
+    """Encrypts outgoing messages. Every message gets a unique nonce."""
+
+    def __init__(self, key: bytes, direction: int):
+        self.aead = ChaCha20Poly1305(key)
+        self.direction = direction
+        # Session = current time in seconds, so it grows between runs.
+        # Do not start the script twice within the same second.
+        self.session = int(time.time()) & 0xFFFFFFFF
+        self.counter = 0
+
+    def pack(self, plaintext: bytes) -> bytes:
+        if len(plaintext) > MAX_PLAINTEXT:
+            raise ValueError(f"message is longer than {MAX_PLAINTEXT} bytes")
+        if self.counter == 0xFFFFFFFF:
+            raise RuntimeError("counter exhausted, restart the script")
+        self.counter += 1
+        nonce = make_nonce(self.direction, self.session, self.counter)
+        ct_and_tag = self.aead.encrypt(nonce, plaintext, None)
+        header = struct.pack(">II", self.session, self.counter)
+        return (header + ct_and_tag).hex().encode("ascii")
+
+
+class Receiver:
+    """Checks and decrypts incoming packets, rejects replays."""
+
+    def __init__(self, key: bytes, direction: int):
+        self.aead = ChaCha20Poly1305(key)
+        self.direction = direction
+        self.last_session = None
+        self.last_counter = 0
+
+    def unpack(self, line: bytes) -> bytes:
+        raw = bytes.fromhex(line.decode("ascii").strip())
+        if not HEADER_LEN + TAG_LEN <= len(raw) <= HEADER_LEN + MAX_PLAINTEXT + TAG_LEN:
+            raise ValueError("wrong packet length")
+        session, counter = struct.unpack(">II", raw[:HEADER_LEN])
+
+        if self.last_session is not None and (
+            session < self.last_session
+            or (session == self.last_session and counter <= self.last_counter)
+        ):
+            raise ValueError("replayed or old packet")
+
+        nonce = make_nonce(self.direction, session, counter)
+        try:
+            plaintext = self.aead.decrypt(nonce, raw[HEADER_LEN:], None)
+        except InvalidTag:
+            raise ValueError("bad tag: wrong key or modified packet")
+
+        # Update replay state only after the tag is verified
+        self.last_session, self.last_counter = session, counter
+        return plaintext
+
+
+def parse_key(text: str) -> bytes:
+    text = text.strip()
+    try:
+        key = bytes.fromhex(text)
+    except ValueError:
+        key = b""
+    if len(key) != 32:
+        sys.exit("Key must be 64 hex characters")
+    return key
+
+
+def load_key(key_file) -> bytes:
+    if key_file:
+        return parse_key(Path(key_file).read_text())
+    if os.environ.get("EBS_KEY"):
+        return parse_key(os.environ["EBS_KEY"])
+    for path in (Path.cwd() / KEY_FILE_NAME, Path(__file__).with_name(KEY_FILE_NAME)):
+        if path.exists():
+            return parse_key(path.read_text())
+    sys.exit(f"No key found. Run --genkey, set EBS_KEY or create {KEY_FILE_NAME}")
+
+
+def generate_key():
+    key = os.urandom(32)
+    txt, header = Path("key.txt"), Path("key.h")
+    for p in (txt, header):
+        if p.exists():
+            sys.exit(f"{p} already exists, not overwriting it")
+    txt.write_text(key.hex() + "\n")
+    rows = ",\n".join(
+        "  " + ", ".join(f"0x{b:02x}" for b in key[i:i + 8]) for i in range(0, 32, 8)
+    )
+    header.write_text(
+        "// Generated by ble_secure.py --genkey. Keep this file private.\n"
+        "#ifndef EBS_KEY_H\n#define EBS_KEY_H\n\n#include <stdint.h>\n\n"
+        f"const uint8_t EBS_KEY[32] = {{\n{rows},\n}};\n\n#endif\n"
+    )
+    for p in (txt, header):
+        try:
+            os.chmod(p, 0o600)
+        except OSError:
+            pass
+    print("Created key.txt (for this script) and key.h (copy it into the sketch folder).")
+    print("Paste the contents of key.txt into the web page. Never commit these files.")
+
+
+async def run_ble(key: bytes, addr: str):
+    from bleak import BleakClient
+
+    tx = Sender(key, DIR_TO_DEVICE)
+    rx = Receiver(key, DIR_FROM_DEVICE)
+    buf = bytearray()
+
+    def on_notify(_, data: bytearray):
+        # Packets arrive in ~20 byte pieces: collect until '\n'
+        buf.extend(data)
+        while b"\n" in buf:
+            line, _, rest = bytes(buf).partition(b"\n")
+            buf[:] = rest
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                print("<", rx.unpack(line).decode("utf-8", errors="replace"))
+            except ValueError as e:
+                print("! rejected:", e)
+        if len(buf) > 1024:
+            buf.clear()
+
+    async with BleakClient(addr) as client:
+        char = client.services.get_characteristic(CHAR_UUID)
+        if char is None:
+            sys.exit("Characteristic FFE1 not found on this device")
+        await client.start_notify(char, on_notify)
+        need_response = "write-without-response" not in char.properties
+        print(f"Connected, session {tx.session}. Type a message, Enter to send, Ctrl+C to quit")
+
+        loop = asyncio.get_running_loop()
+        while True:
+            line = await loop.run_in_executor(None, sys.stdin.readline)
+            if not line:
+                break
+            text = line.rstrip("\r\n")
+            if not text:
+                continue
+            try:
+                frame = tx.pack(text.encode("utf-8")) + b"\n"
+            except ValueError as e:
+                print("!", e)
+                continue
+            for i in range(0, len(frame), BLE_CHUNK):
+                await client.write_gatt_char(char, frame[i:i + BLE_CHUNK], response=need_response)
+                if not need_response:
+                    await asyncio.sleep(0.02)  # let the module pass bytes to its UART
+            print(">", text)
+
+
+def main():
+    p = argparse.ArgumentParser(description="Encrypted chat with a device over BLE")
+    p.add_argument("--genkey", action="store_true", help="create key.txt and key.h")
+    p.add_argument("--addr", default=os.environ.get("EBS_ADDR"),
+                   help="BLE address of the module (or env EBS_ADDR)")
+    p.add_argument("--key-file", help="file with the key in hex")
+    p.add_argument("--encrypt", metavar="TEXT", help="encrypt text and print the packet")
+    p.add_argument("--decrypt", metavar="HEX", help="decrypt a packet from the device")
+    a = p.parse_args()
+
+    if a.genkey:
+        generate_key()
+        return
+
+    key = load_key(a.key_file)
+    if a.encrypt is not None:
+        packet = Sender(key, DIR_TO_DEVICE).pack(a.encrypt.encode("utf-8"))
+        print("Paste into the serial monitor (with the '!'):")
+        print("!" + packet.decode())
+    elif a.decrypt is not None:
+        try:
+            text = Receiver(key, DIR_FROM_DEVICE).unpack(a.decrypt.encode())
+            print("Decrypted:", text.decode("utf-8", errors="replace"))
+        except ValueError as e:
+            print("Error:", e)
+    elif a.addr:
+        try:
+            asyncio.run(run_ble(key, a.addr))
+        except KeyboardInterrupt:
+            pass
+    else:
+        p.error("give --addr (or set EBS_ADDR), or use --encrypt / --decrypt / --genkey")
+
+
+if __name__ == "__main__":
+    main()
